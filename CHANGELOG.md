@@ -1,5 +1,36 @@
 # Change log
 
+## 2026-12-01
+
+- Added a reusable full coupled-eigensystem flux sweep and Purcell T1-over-
+  flux post-processing from the stored eigenpairs, keeping diagonalization
+  independent of the analysis performed on those eigenstates. Full chi sweeps
+  and spectrum plots can now consume the same stored eigensystem. The notebook
+  computes it once immediately after resonator setup and reuses it downstream.
+
+## 2026-11-24
+
+- Changed Purcell APIs to return the Purcell rate in GHz and accept resonator
+  quality factor instead of `kappa_r`; the linewidth is computed as
+  `kappa_r = f_r / Q`.
+- Made capacitance-asymmetry rate sweeps restore the device's previous
+  effective charging energies, resonator couplings, and resonator effective
+  charging energy after completion or failure.
+- Made the 2D EJ/CJ asymmetry sweep restore the device's original junction
+  energies and capacitances after completion or failure.
+- Added a notebook heatmap of the full Purcell rate over EJ asymmetry from
+  0–20% and CJ asymmetry from 0–10%; shared coupling-state restoration now
+  also preserves the device's original junction capacitances.
+- Added regression tests verifying EJ and CJ parameters remain unchanged
+  after sweeps, including restoration of EJ values when an EJ sweep fails.
+- Added named perturbative and full coupled-spectrum Purcell-rate capacitance-
+  asymmetry sweeps for `Double_Junc_Fluxonium`, with a reusable pointwise
+  perturbative `Purcell_rate_perturbative` calculation, plus a two-dimensional
+  full-spectrum sweep over EJ and CJ asymmetries. Fixed the mixed
+  qubit/internal charge operator to act on the same Hilbert space as the Hamiltonian,
+  and made shared full-spectrum T1 calculations handle zero matrix elements
+  without emitting divide-by-zero values.
+
 ## 2026-11-17
 
 - Added shared internal-mode charge-operator state identification and used it

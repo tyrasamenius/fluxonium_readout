@@ -1,14 +1,35 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import matplotlib.pyplot as plt
 import numpy as np
 
+import fluxonium_classes
 from fluxonium_classes import Double_Junc_Fluxonium
 
 
 class IdentifyStateIndexTests(unittest.TestCase):
+    def test_mixed_charge_operator_has_device_hilbert_space_shape(self):
+        device = Double_Junc_Fluxonium(
+            E_J1=8.0,
+            E_J2=8.0,
+            C_J1=1.0,
+            C_J2=1.0,
+            C=0.0,
+            E_L=1.0,
+            delta_phi=0.5,
+            nbr_periods=1,
+            N_charge=3,
+        )
+
+        expected_shape = (device.N_phi * device.N_charge,) * 2
+        self.assertEqual(device.nq_ni_op.shape, expected_shape)
+        np.testing.assert_array_equal(
+            device.nq_ni_op.shape,
+            device.nq_op.shape,
+        )
+
     def test_returns_best_matching_eigenstate_and_overlap(self):
         device = Double_Junc_Fluxonium.__new__(Double_Junc_Fluxonium)
         eigenstates = np.eye(3, dtype=complex)
@@ -52,6 +73,7 @@ class IdentifyStateIndexTests(unittest.TestCase):
     def test_full_spectrum_plot_highlights_tracked_states(self):
         device = Double_Junc_Fluxonium.__new__(Double_Junc_Fluxonium)
         device.resonators = [SimpleNamespace(get_freq_eff=lambda: 5.0)]
+        eigensystem = {"test": "eigenpairs"}
         device.find_chi_full_over_flux = Mock(
             return_value=(
                 [0.0, 0.0],
@@ -62,7 +84,11 @@ class IdentifyStateIndexTests(unittest.TestCase):
             )
         )
 
-        fig, ax = device.plot_spectrum_full_over_flux(0, [2.0, 1.0])
+        fig, ax = device.plot_spectrum_full_over_flux(
+            0,
+            [2.0, 1.0],
+            eigensystem=eigensystem,
+        )
         self.addCleanup(plt.close, fig)
 
         self.assertEqual(
@@ -72,6 +98,62 @@ class IdentifyStateIndexTests(unittest.TestCase):
         np.testing.assert_allclose(ax.lines[-3].get_ydata(), [5.2, 5.1])
         np.testing.assert_allclose(ax.lines[-2].get_ydata(), [3.0, 4.0])
         np.testing.assert_allclose(ax.lines[-1].get_ydata(), [8.4, 9.3])
+        self.assertIs(
+            device.find_chi_full_over_flux.call_args.kwargs["eigensystem"],
+            eigensystem,
+        )
+
+    def test_chi_flux_sweep_reuses_matching_eigensystem(self):
+        device = Double_Junc_Fluxonium.__new__(Double_Junc_Fluxonium)
+        device.resonators = [
+            SimpleNamespace(get_freq_eff=lambda: 5.0),
+        ]
+        device.res_couplings = [["configured coupling"]]
+        energies = np.array([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]])
+        states = np.zeros((2, 8, 4), dtype=complex)
+        eigensystem = {
+            "phi_es": np.array([0.2, 0.1]),
+            "energies": energies,
+            "states": states,
+            "symmetric": True,
+            "res_ind": 0,
+        }
+        device.find_chi_full = Mock(
+            side_effect=[
+                (10.0, 5.1, 5.2, 4.0, energies[1] - energies[1, 0]),
+                (20.0, 5.3, 5.4, 3.0, energies[0] - energies[0, 0]),
+            ]
+        )
+
+        with patch.object(fluxonium_classes, "eigsh") as diagonalize:
+            result = device.find_chi_full_over_flux(
+                0,
+                [0.2, 0.1],
+                n_eigenstates=4,
+                return_spectrum=True,
+                eigensystem=eigensystem,
+            )
+
+        np.testing.assert_allclose(
+            result[:4],
+            (
+                [20.0, 10.0],
+                [300.0, 100.0],
+                [400.0, 200.0],
+                [3.0, 4.0],
+            ),
+        )
+        self.assertEqual(device.find_chi_full.call_count, 2)
+        first_call, second_call = device.find_chi_full.call_args_list
+        self.assertEqual((first_call.args[0], first_call.args[1]), (0, 0.1))
+        self.assertEqual((second_call.args[0], second_call.args[1]), (0, 0.2))
+        self.assertEqual(first_call.kwargs["return_spectrum"], True)
+        self.assertEqual(first_call.kwargs["n_eigenstates"], 4)
+        np.testing.assert_array_equal(first_call.kwargs["eigenpairs"][0], energies[1])
+        np.testing.assert_array_equal(first_call.kwargs["eigenpairs"][1], states[1])
+        np.testing.assert_array_equal(second_call.kwargs["eigenpairs"][0], energies[0])
+        np.testing.assert_array_equal(second_call.kwargs["eigenpairs"][1], states[0])
+        diagonalize.assert_not_called()
 
 
 if __name__ == "__main__":
