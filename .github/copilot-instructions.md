@@ -14,6 +14,7 @@ requests in this repository.
 - Keep variable names instructive and consistent with the physics context.
 - When the user makes local edits, check that they align with the physics and give feedback without changing them. 
 - Update the change log in `CHANGELOG.md` for any assistant-authored changes that are identifiable from the conversation.
+- Make relevant tests in `tests/` pass before committing any changes. If a test is failing, explain why and how to fix it.
 
 # Skills
 

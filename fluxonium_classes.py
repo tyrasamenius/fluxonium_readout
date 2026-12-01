@@ -6,6 +6,16 @@ import warnings
 from scipy.sparse import kron, eye, diags
 from scipy.sparse.linalg import eigsh
 
+def _kappa_from_quality_factor(resonator, quality_factor):
+    if quality_factor <= 0:
+        raise ValueError("quality_factor must be positive")
+    frequency = (
+        resonator.get_freq_eff()
+        if resonator.E_C_eff is not None
+        else resonator.get_freq()
+    )
+    return frequency / quality_factor
+
 class Device:
     e = 1.602*10**(-19)
     h = 6.626*10**(-34)
@@ -276,7 +286,7 @@ class Fluxonium(Device):
         return chis, frs, fqs
 
 
-    def Purcell_lim_T1_analytical(self, res_ind, phi_e, kappa_r):
+    def Purcell_rate_analytical(self, res_ind, phi_e, resonator_quality_factor):
         H_effs = self.get_h_effs(phi_e)
         H_eff = H_effs[res_ind]
         vals, vecs = H_eff.eigenstates(eigvals=4)
@@ -290,11 +300,10 @@ class Fluxonium(Device):
         g_charge_charge = self.res_coupling_strengths[res_ind]
         g = g_charge_charge * ( self.get_n_zpf(phi_e) * res.get_n_zpf())
 
-        gamma = kappa_r*np.abs(g/delta)**2
-        T1 = 1/gamma * 10 ** (-6) # ms
-        return T1
+        kappa_r = _kappa_from_quality_factor(res, resonator_quality_factor)
+        return kappa_r*np.abs(g/delta)**2
 
-    def Purcell_lim_T1_sim(self, res_ind, phi_e, kappa_r):
+    def Purcell_rate_sim(self, res_ind, phi_e, resonator_quality_factor):
         H = self.get_coupled_hamiltonian(res_ind, phi_e)
         res = self.resonators[res_ind]
 
@@ -302,10 +311,8 @@ class Fluxonium(Device):
         vals, vecs = H.eigenstates(eigvals=4)
         g_state = vecs[0]
         e_state = vecs[1] # assuming f_q < f_r
-        gamma = kappa_r*np.abs(g_state.overlap(a_op * e_state))**2
-
-        T1 = 1/gamma
-        return T1 * 10 ** (-6) # ms
+        kappa_r = _kappa_from_quality_factor(res, resonator_quality_factor)
+        return kappa_r*np.abs(g_state.overlap(a_op * e_state))**2
 
     def get_charge_op(self):
         N_phi = self.N_phi
@@ -386,11 +393,51 @@ class Double_Junc_Fluxonium(Device):
         d1_op = diags([-np.ones(self.N_phi-1), np.ones(self.N_phi-1)], [-1, 1]) / (2*delta_phi)
         self.n_op = -1j * d1_op
         self.nq_op = kron(self.n_op, eye(self.N_charge))
-        self.ni_op = kron(eye(self.N_phi), diags(np.arange(-self.N_charge//2+1, self.N_charge//2 + 1)))
-        self.nq_ni_op = kron(self.nq_op, self.ni_op)
+        self.ni_op = kron(
+            eye(self.N_phi),
+            diags(
+                np.arange(
+                    -self.N_charge//2+1,
+                    self.N_charge//2 + 1,
+                    dtype=float,
+                ),
+            ),
+        )
+        n_i = diags(
+            np.arange(
+                -self.N_charge//2+1,
+                self.N_charge//2 + 1,
+                dtype=float,
+            ),
+            format="csr",
+        )
+        self.nq_ni_op = kron(self.n_op, n_i, format="csr")
 
         d2_op = diags([np.ones(self.N_phi-1), -2*np.ones(self.N_phi), np.ones(self.N_phi-1)], [-1, 0, 1]) / (delta_phi**2)
         self.n_sq_op = -1 * d2_op
+
+    def _with_restored_coupling_state(self, resonator, calculation):
+        state = (
+            self.resonators,
+            self.eff_ECs,
+            self.res_coupling_strengths,
+            self.res_couplings,
+            resonator.E_C_eff,
+            self.C_J1,
+            self.C_J2,
+        )
+        try:
+            return calculation()
+        finally:
+            (
+                self.resonators,
+                self.eff_ECs,
+                self.res_coupling_strengths,
+                self.res_couplings,
+                resonator.E_C_eff,
+                self.C_J1,
+                self.C_J2,
+            ) = state
 
     def _get_fast_mode_eigensystem_symm(self, E_Ci, phi_vals, N_charge):
         if (
@@ -849,7 +896,13 @@ class Double_Junc_Fluxonium(Device):
     def get_h_symm(self, E_Cq, E_Ci, phi_e, ng = 0):
         N_charge = self.N_charge
         n_vals = np.arange(-N_charge//2+1, N_charge//2 + 1)
-        ni_squared = kron(eye(self.N_phi), (diags(n_vals ) - ng*eye(N_charge))**2)
+        ni_squared = kron(
+            eye(self.N_phi),
+            (
+                diags(n_vals.astype(float))
+                - ng*eye(N_charge)
+            )**2,
+        )
         nq_squared = kron(self.n_sq_op, eye(N_charge))
         Cterm = 4 * E_Cq * nq_squared + 4 * E_Ci * ni_squared
         cos_phase_over_2_op = diags(np.cos(1/2*self.phi_vals_symm))
@@ -861,6 +914,36 @@ class Double_Junc_Fluxonium(Device):
         Lterm = 1/2*self.E_L*kron(phase_sq_op, eye(N_charge))
         H = Cterm + Jterm + Lterm
         return H
+    
+    def get_h_asymm(self, E_Cq, E_Ci, g_qi, phi_e, ng = 0):
+            N_charge = self.N_charge
+            n_vals = np.arange(-N_charge//2+1, N_charge//2 + 1)
+            ni_squared = kron(
+                eye(self.N_phi),
+                (
+                    diags(n_vals.astype(float))
+                    - ng*eye(N_charge)
+                )**2,
+            )
+            nq_squared = kron(self.n_sq_op, eye(N_charge))
+            Cterm = 4 * E_Cq * nq_squared + 4 * E_Ci * ni_squared + g_qi * self.nq_ni_op
+            cos_phase_over_2_op = diags(np.cos(1/2*self.phi_vals_symm))
+            cos_q_op = kron(cos_phase_over_2_op, eye(N_charge))
+            cos_i_op = kron(eye(self.N_phi), diags([np.ones(N_charge-1), np.ones(N_charge-1)], [-1, 1])/2)
+            sin_phase_over_2_op = diags(np.sin(1/2*self.phi_vals_symm))
+            sin_q_op = kron(sin_phase_over_2_op, eye(N_charge))
+            sin_i_charge_op = diags(
+                [-0.5j * np.ones(N_charge - 1),
+                0.5j * np.ones(N_charge - 1)],
+                offsets=[-1, 1]
+            )
+            sin_i_op = kron(eye(self.N_phi), sin_i_charge_op)
+    
+            phase_sq_op = diags((self.phi_vals_symm-phi_e)**2)
+            Jterm = -(self.E_J1+self.E_J2)*cos_q_op*cos_i_op-(self.E_J1-self.E_J2)*sin_q_op*sin_i_op
+            Lterm = 1/2*self.E_L*kron(phase_sq_op, eye(N_charge))
+            H = Cterm + Jterm + Lterm
+            return H
 
     def get_h_effs_symm(self, phi_e):
 
@@ -876,6 +959,19 @@ class Double_Junc_Fluxonium(Device):
                 H_effs.append(h)
 
             return H_effs
+    
+    def get_h_effs_asymm(self, phi_e):
+    
+                if self.eff_ECs is None:
+                    raise ValueError("Effective charging energies not set")
+    
+                H_effs = []
+    
+                for E_C_eff in self.eff_ECs:
+                    h = self.get_h_asymm(E_C_eff[0], E_C_eff[1], E_C_eff[2], phi_e)
+                    H_effs.append(h)
+    
+                return H_effs
 
     def find_chi_SW(self, eigvals, eigvecs, gqr, gir, fr, nr_zpf, number_states):
             """Return the resonator pull f_r|1 - f_r|0 and its state shifts."""
@@ -940,6 +1036,7 @@ class Double_Junc_Fluxonium(Device):
         return_tracking_states=False,
         n_eigenstates=43,
         return_spectrum=False,
+        eigenpairs=None,
     ):
             """Calculate the full-model chi at one flux, optionally tracking states."""
             res = self.resonators[res_ind]
@@ -948,26 +1045,48 @@ class Double_Junc_Fluxonium(Device):
             a_dag = diags(np.sqrt(np.arange(1, Nr)), -1, shape=(Nr, Nr), format="csr")
             a_dag_full = kron(eye(device_dimension, format="csr"), a_dag, format="csr")
 
-            h_effs = self.get_h_effs_symm(phi_ext)
-            h_eff = h_effs[res_ind]
-            H_0 = kron( h_eff, eye(Nr) ) + kron( eye(device_dimension), res.get_h_eff_sparse())
-            resonator_coupling_mode_q = self.res_couplings[res_ind][0]
-            resonator_coupling_mode_i = self.res_couplings[res_ind][1]
-            H_tot = H_0 + resonator_coupling_mode_q + resonator_coupling_mode_i
-            if (
-                not isinstance(n_eigenstates, (int, np.integer))
-                or n_eigenstates < 4
-                or n_eigenstates >= H_tot.shape[0]
-            ):
+            hilbert_dimension = device_dimension * Nr
+            if not isinstance(n_eigenstates, (int, np.integer)) or n_eigenstates < 4:
                 raise ValueError(
-                    "n_eigenstates must be an integer between 4 and the "
-                    "Hamiltonian dimension minus 1"
+                    "n_eigenstates must be an integer of at least 4"
                 )
-            energies, states = eigsh(H_tot, k=n_eigenstates, which="SA")
+            if n_eigenstates >= hilbert_dimension:
+                raise ValueError(
+                    "n_eigenstates must be smaller than the Hamiltonian dimension"
+                )
+            if eigenpairs is None:
+                h_effs = self.get_h_effs_symm(phi_ext)
+                h_eff = h_effs[res_ind]
+                H_0 = kron(h_eff, eye(Nr)) + kron(
+                    eye(device_dimension),
+                    res.get_h_eff_sparse(),
+                )
+                resonator_coupling_mode_q = self.res_couplings[res_ind][0]
+                resonator_coupling_mode_i = self.res_couplings[res_ind][1]
+                H_tot = H_0 + resonator_coupling_mode_q + resonator_coupling_mode_i
+                energies, states = eigsh(
+                    H_tot,
+                    k=n_eigenstates,
+                    which="SA",
+                )
+            else:
+                energies, states = eigenpairs
+                energies = np.asarray(energies)
+                states = np.asarray(states)
+                if (
+                    energies.ndim != 1
+                    or states.ndim != 2
+                    or states.shape[0] != hilbert_dimension
+                    or states.shape[1] != energies.size
+                    or energies.size < n_eigenstates
+                ):
+                    raise ValueError("eigenpairs have incompatible dimensions")
+                energies = energies[:n_eigenstates]
+                states = states[:, :n_eigenstates]
 
-            idx = np.argsort(energies)
-            energies = energies[idx]
-            states = states[:, idx]
+            order = np.argsort(energies)
+            energies = energies[order]
+            states = states[:, order]
 
             ground_state = states[:, 0]
             mediator_operator = kron(
@@ -1034,7 +1153,13 @@ class Double_Junc_Fluxonium(Device):
             return result
 
     def find_chi_full_over_flux(
-        self, res_ind, phi_es, qubit_phi_e=np.pi, n_eigenstates=43, return_spectrum=False
+        self,
+        res_ind,
+        phi_es,
+        qubit_phi_e=np.pi,
+        n_eigenstates=43,
+        return_spectrum=False,
+        eigensystem=None,
     ):
             """Sweep chi, leaving flux points with ambiguous states unplotted."""
             if not hasattr(self, "res_couplings"):
@@ -1054,17 +1179,47 @@ class Double_Junc_Fluxonium(Device):
             sorted_phi_es = phi_es[sorted_indices]
             if np.any(np.diff(sorted_phi_es) <= 0):
                 raise ValueError("phi_es values must be unique")
+            if eigensystem is not None:
+                eigensystem_phi_es = np.asarray(eigensystem["phi_es"], dtype=float)
+                if (
+                    eigensystem.get("res_ind") != res_ind
+                    or eigensystem.get("symmetric") is not True
+                    or not np.array_equal(eigensystem_phi_es, phi_es)
+                ):
+                    raise ValueError(
+                        "eigensystem must match res_ind, use the symmetric "
+                        "Hamiltonian, and contain phi_es in the same order"
+                    )
+                energies_over_flux = np.asarray(eigensystem["energies"])
+                states_over_flux = np.asarray(eigensystem["states"])
+                if (
+                    energies_over_flux.ndim != 2
+                    or states_over_flux.ndim != 3
+                    or energies_over_flux.shape[0] != phi_es.size
+                    or states_over_flux.shape[0] != phi_es.size
+                    or states_over_flux.shape[2] != energies_over_flux.shape[1]
+                    or energies_over_flux.shape[1] < n_eigenstates
+                ):
+                    raise ValueError("eigensystem has incompatible energy/state shapes")
 
             results = [None] * phi_es.size
             for flux_index, phi_ext in enumerate(sorted_phi_es):
                 try:
+                    input_index = sorted_indices[flux_index]
+                    eigenpairs = None
+                    if eigensystem is not None:
+                        eigenpairs = (
+                            energies_over_flux[input_index],
+                            states_over_flux[input_index],
+                        )
                     result = self.find_chi_full(
                         res_ind,
                         phi_ext,
                         return_spectrum=return_spectrum,
                         n_eigenstates=n_eigenstates,
+                        eigenpairs=eigenpairs,
                     )
-                    results[sorted_indices[flux_index]] = (
+                    results[input_index] = (
                         result[:4] + ((result[4],) if return_spectrum else ())
                     )
                 except (RuntimeError, ValueError) as error:
@@ -1099,7 +1254,166 @@ class Double_Junc_Fluxonium(Device):
                 return (*sweep_results, np.asarray(spectra))
             return sweep_results
 
-    def plot_spectrum_full_over_flux(self, res_ind, phi_es, qubit_phi_e=np.pi, n_eigenstates=43):
+    def full_eigensystem_over_flux(
+        self,
+        res_ind,
+        phi_es,
+        n_eigenstates=43,
+        symmetric=False,
+    ):
+        """Diagonalize the coupled Hamiltonian at each flux and retain eigenpairs.
+
+        Resonator coupling must already be configured with
+        ``add_resonator_coupling``. The returned dictionary stores fluxes in
+        the input order, energies with shape ``(n_flux, n_eigenstates)``, and
+        eigenvectors with shape
+        ``(n_flux, hilbert_dimension, n_eigenstates)``. Retaining all
+        eigenvectors can require substantial memory for large flux grids.
+        """
+        phi_es = np.asarray(phi_es, dtype=float)
+        if phi_es.ndim != 1 or phi_es.size == 0:
+            raise ValueError("phi_es must be a non-empty one-dimensional array")
+        if not hasattr(self, "res_couplings") or self.res_couplings is None:
+            raise RuntimeError("Call add_resonator_coupling first")
+        if (
+            not isinstance(n_eigenstates, (int, np.integer))
+            or n_eigenstates < 1
+        ):
+            raise ValueError("n_eigenstates must be a positive integer")
+        if not isinstance(symmetric, (bool, np.bool_)):
+            raise TypeError("symmetric must be a boolean")
+
+        resonator = self.resonators[res_ind]
+        dimension = self.N_phi * self.N_charge * resonator.fock_dim
+        if n_eigenstates >= dimension:
+            raise ValueError(
+                "n_eigenstates must be smaller than the Hamiltonian dimension"
+            )
+
+        energies_over_flux = np.empty((phi_es.size, n_eigenstates), dtype=float)
+        states_over_flux = np.empty(
+            (phi_es.size, dimension, n_eigenstates),
+            dtype=complex,
+        )
+        hamiltonian_builder = (
+            self.get_coupled_hamiltonian_symm
+            if symmetric
+            else self.get_coupled_hamiltonian_asymm
+        )
+
+        for flux_index, phi_ext in enumerate(phi_es):
+            energies, states = eigsh(
+                hamiltonian_builder(res_ind, phi_ext),
+                k=n_eigenstates,
+                which="SA",
+            )
+            order = np.argsort(energies)
+            energies_over_flux[flux_index] = energies[order]
+            states_over_flux[flux_index] = states[:, order]
+
+        return {
+            "phi_es": phi_es.copy(),
+            "energies": energies_over_flux,
+            "states": states_over_flux,
+            "symmetric": bool(symmetric),
+            "res_ind": res_ind,
+        }
+
+    def _purcell_T1_from_eigenpairs(
+        self,
+        phi_es,
+        energies_over_flux,
+        states_over_flux,
+        res_ind,
+        resonator_quality_factor,
+    ):
+        """Calculate Purcell rates and T1 in ns from eigenpairs."""
+        n_eigenstates = energies_over_flux.shape[1]
+        resonator = self.resonators[res_ind]
+        Nr = resonator.fock_dim
+        device_dimension = self.N_phi * self.N_charge
+        a_dag = diags(
+            np.sqrt(np.arange(1, Nr)),
+            -1,
+            shape=(Nr, Nr),
+            format="csr",
+        )
+        a_dag_full = kron(
+            eye(device_dimension, format="csr"),
+            a_dag,
+            format="csr",
+        )
+        purcell_rates = np.empty(phi_es.size, dtype=float)
+        for flux_index in range(phi_es.size):
+            purcell_rates[flux_index] = self.Purcell_rate(
+                energies_over_flux[flux_index],
+                states_over_flux[flux_index],
+                n_eigenstates,
+                a_dag_full,
+                resonator,
+                resonator_quality_factor,
+                Nr,
+            )
+
+        purcell_T1_ns = np.divide(
+            1.0,
+            purcell_rates,
+            out=np.full_like(purcell_rates, np.inf),
+            where=purcell_rates > 0,
+        )
+        return {
+            "phi_es": phi_es.copy(),
+            "purcell_rates_GHz": purcell_rates,
+            "purcell_T1_ns": purcell_T1_ns,
+        }
+
+    def Purcell_T1_from_eigensystem(
+        self,
+        eigensystem,
+        resonator_quality_factor,
+    ):
+        """Calculate Purcell rates and T1 in ns from stored eigenpairs."""
+        phi_es = np.asarray(eigensystem["phi_es"], dtype=float)
+        energies_over_flux = np.asarray(eigensystem["energies"])
+        states_over_flux = np.asarray(eigensystem["states"])
+        res_ind = eigensystem["res_ind"]
+        dimension = (
+            self.N_phi
+            * self.N_charge
+            * self.resonators[res_ind].fock_dim
+        )
+        if (
+            phi_es.ndim != 1
+            or phi_es.size == 0
+            or energies_over_flux.ndim != 2
+            or states_over_flux.ndim != 3
+            or energies_over_flux.shape[0] != phi_es.size
+            or states_over_flux.shape[0] != phi_es.size
+            or states_over_flux.shape[1] != dimension
+            or states_over_flux.shape[2] != energies_over_flux.shape[1]
+        ):
+            raise ValueError("eigensystem has inconsistent flux, energy, or state shapes")
+        if energies_over_flux.shape[1] < 4:
+            raise ValueError(
+                "At least 4 eigenstates are required to identify the Purcell transition"
+            )
+
+        return self._purcell_T1_from_eigenpairs(
+            phi_es,
+            energies_over_flux,
+            states_over_flux,
+            res_ind,
+            resonator_quality_factor,
+        )
+
+    def plot_spectrum_full_over_flux(
+        self,
+        res_ind,
+        phi_es,
+        qubit_phi_e=np.pi,
+        n_eigenstates=43,
+        eigensystem=None,
+    ):
         """Plot the coupled spectrum and overlap-tracked resonator/qubit states."""
         phi_es = np.asarray(phi_es, dtype=float)
         _, chi0s, chi1s, fqs, spectra = self.find_chi_full_over_flux(
@@ -1108,6 +1422,7 @@ class Double_Junc_Fluxonium(Device):
             qubit_phi_e=qubit_phi_e,
             n_eigenstates=n_eigenstates,
             return_spectrum=True,
+            eigensystem=eigensystem,
         )
         order = np.argsort(phi_es)
         sorted_phi_es = phi_es[order]
@@ -1354,6 +1669,21 @@ class Double_Junc_Fluxonium(Device):
             )
             coupling = sum(self.res_couplings[res_ind])
             return h_uncoupled + coupling
+    
+    def get_coupled_hamiltonian_asymm(self, res_ind, phi_e):
+                """Build the iq-basis device-resonator Hamiltonian for one resonator."""
+                resonator = self.resonators[res_ind]
+                device_dimension = self.N_phi*self.N_charge
+                h_eff = self.get_h_effs_asymm(phi_e)[res_ind]
+                h_uncoupled = (
+                    kron(h_eff, eye(resonator.fock_dim))
+                    + kron(
+                        eye(device_dimension),
+                        resonator.get_h_eff_sparse(),
+                    )
+                )
+                coupling = sum(self.res_couplings[res_ind])
+                return h_uncoupled + coupling
 
     def identify_mediator_state_index(
         self,
@@ -1414,45 +1744,298 @@ class Double_Junc_Fluxonium(Device):
 
         return indices, all_overlaps
 
-    def Purcell_lim_T1_sim(self, res_ind, phi_e, kappa_r):
-            H = self.get_coupled_hamiltonian_symm(res_ind, phi_e)
-            res = self.resonators[res_ind]
+    def Purcell_rate_perturbative(
+        self,
+        energies,
+        states,
+        n_eigenstates,
+        G_qr,
+        resonator,
+        resonator_quality_factor,
+    ):
+        """Calculate the perturbative Purcell rate in GHz."""
+        idx = np.argsort(energies)
+        energies = energies[idx]
+        states = states[:, idx]
 
+        ground_state = states[:, 0]
+        mediator_state_index = self.identify_mediator_state_index(
+            ground_state,
+            states,
+            mediator_operator=self.ni_op,
+            excluded_indices=[0],
+            min_overlap=0.5,
+        )
+
+        state_q1_index = next(
+            state_index
+            for state_index in range(1, n_eigenstates)
+            if state_index != mediator_state_index
+        )
+
+        q1_state = states[:, state_q1_index]
+        nq_matrix_element_sq = np.abs(
+            q1_state.conj() @ (self.nq_op @ ground_state)
+        )**2
+        kappa_r = _kappa_from_quality_factor(
+            resonator,
+            resonator_quality_factor,
+        )
+        delta = resonator.get_freq_eff() - (energies[state_q1_index] - energies[0])
+        gamma = kappa_r * (G_qr / delta)**2 * nq_matrix_element_sq
+        return gamma
+
+    def Purcell_rate_over_cap_asym(self, C_J_asymmetries, C_J, C, Cg, resonator, phi_e, resonator_quality_factor, n_eigenstates=4):
+        """Sweep the perturbative Purcell rate over junction capacitance asymmetry."""
+        def calculate_sweep():
+            gammaPs = []
+            Cr = resonator.C_r
+            for C_J_asymmetry in C_J_asymmetries:
+                C_J1 = C_J * (1 + C_J_asymmetry)
+                C_J2 = C_J * (1 - C_J_asymmetry)
+                k = (C_J1 - C_J2) / (C_J1 + C_J2 + Cg)
+                cap_mat = np.matrix([
+                    [C_J1 + C + Cg/2, C, Cg/2],
+                    [C, C_J2 + C + Cg/2, -Cg/2],
+                    [Cg/2, -Cg/2, Cg + Cr],
+                ])
+                transformed_cap_mat = cap_matrix_qi_basis(k, cap_mat)
+                _, _, _, gqr, _, _ = self.add_resonator_coupling(
+                    [resonator],
+                    [transformed_cap_mat],
+                )
+                G_qr = gqr * resonator.get_n_zpf()
+                H = self.get_h_effs_asymm(phi_e)[0]
+                energies, states = eigsh(H, k=n_eigenstates, which="SA")
+                gammaPs.append(
+                    self.Purcell_rate_perturbative(
+                        energies,
+                        states,
+                        n_eigenstates,
+                        G_qr,
+                        resonator,
+                        resonator_quality_factor,
+                    )
+                )
+            return gammaPs
+
+        return self._with_restored_coupling_state(resonator, calculate_sweep)
+
+    def Purcell_rate_over_cap_asym_full(self, C_J_asymmetries, C_J, C, Cg, resonator, phi_e, resonator_quality_factor, n_eigenstates=4):
+        """Calculate the full Purcell rate versus CJ asymmetry."""
+        def calculate_sweep():
+            Nr = resonator.fock_dim
+            device_dimension = self.N_phi * self.N_charge
+            a_dag = diags(
+                np.sqrt(np.arange(1, Nr)),
+                -1,
+                shape=(Nr, Nr),
+                format="csr",
+            )
+            a_dag_full = kron(
+                eye(device_dimension, format="csr"),
+                a_dag,
+                format="csr",
+            )
+            gammaPs = []
+            Cr = resonator.C_r
+            for C_J_asymmetry in C_J_asymmetries:
+                C_J1 = C_J * (1 + C_J_asymmetry)
+                C_J2 = C_J * (1 - C_J_asymmetry)
+                k = (C_J1 - C_J2) / (C_J1 + C_J2 + Cg)
+                cap_mat = np.matrix([
+                    [C_J1 + C + Cg/2, C, Cg/2],
+                    [C, C_J2 + C + Cg/2, -Cg/2],
+                    [Cg/2, -Cg/2, Cg + Cr],
+                ])
+                transformed_cap_mat = cap_matrix_qi_basis(k, cap_mat)
+                self.add_resonator_coupling([resonator], [transformed_cap_mat])
+                H_tot = self.get_coupled_hamiltonian_asymm(0, phi_e)
+                energies, states = eigsh(
+                    H_tot,
+                    k=n_eigenstates,
+                    which="SA",
+                )
+                gammaPs.append(
+                    self.Purcell_rate(
+                        energies,
+                        states,
+                        n_eigenstates,
+                        a_dag_full,
+                        resonator,
+                        resonator_quality_factor,
+                        Nr,
+                    )
+                )
+            return gammaPs
+
+        return self._with_restored_coupling_state(resonator, calculate_sweep)
+
+    def Purcell_rate_over_EJ_and_cap_asym_full(
+        self,
+        EJ_asymmetries,
+        C_J_asymmetries,
+        C_J,
+        C,
+        Cg,
+        resonator,
+        phi_e,
+        resonator_quality_factor,
+        n_eigenstates=4,
+    ):
+        """Calculate the full-spectrum Purcell rate on an EJ/CJ asymmetry grid.
+
+        The returned array has shape
+        ``(len(EJ_asymmetries), len(C_J_asymmetries))``.
+        """
+        E_J1_orig = self.E_J1
+        E_J2_orig = self.E_J2
+        C_J1_orig = self.C_J1
+        C_J2_orig = self.C_J2
+
+        def calculate_sweep():
+            Nr = resonator.fock_dim
+            device_dimension = self.N_phi * self.N_charge
+            a_dag = diags(
+                np.sqrt(np.arange(1, Nr)),
+                -1,
+                shape=(Nr, Nr),
+                format="csr",
+            )
+            a_dag_full = kron(
+                eye(device_dimension, format="csr"),
+                a_dag,
+                format="csr",
+            )
+            gammaPs = np.empty(
+                (len(EJ_asymmetries), len(C_J_asymmetries)),
+                dtype=float,
+            )
+            Cr = resonator.C_r
+            for EJ_index, EJ_asymmetry in enumerate(EJ_asymmetries):
+                self.E_J1 = E_J1_orig * (1 + EJ_asymmetry)
+                self.E_J2 = E_J2_orig * (1 - EJ_asymmetry)
+                for C_J_index, C_J_asymmetry in enumerate(C_J_asymmetries):
+                    C_J1 = C_J * (1 + C_J_asymmetry)
+                    C_J2 = C_J * (1 - C_J_asymmetry)
+                    self.C_J1 = C_J1
+                    self.C_J2 = C_J2
+                    k = (C_J1 - C_J2) / (C_J1 + C_J2 + Cg)
+                    cap_mat = np.matrix([
+                        [C_J1 + C + Cg/2, C, Cg/2],
+                        [C, C_J2 + C + Cg/2, -Cg/2],
+                        [Cg/2, -Cg/2, Cg + Cr],
+                    ])
+                    transformed_cap_mat = cap_matrix_qi_basis(k, cap_mat)
+                    self.add_resonator_coupling(
+                        [resonator],
+                        [transformed_cap_mat],
+                    )
+                    H_tot = self.get_coupled_hamiltonian_asymm(0, phi_e)
+                    energies, states = eigsh(
+                        H_tot,
+                        k=n_eigenstates,
+                        which="SA",
+                    )
+                    gammaPs[EJ_index, C_J_index] = self.Purcell_rate(
+                        energies,
+                        states,
+                        n_eigenstates,
+                        a_dag_full,
+                        resonator,
+                        resonator_quality_factor,
+                        Nr,
+                    )
+            return gammaPs
+
+        try:
+            return self._with_restored_coupling_state(
+                resonator,
+                calculate_sweep,
+            )
+        finally:
+            self.E_J1 = E_J1_orig
+            self.E_J2 = E_J2_orig
+            self.C_J1 = C_J1_orig
+            self.C_J2 = C_J2_orig
+
+    def Purcell_rate_over_EJ_asym(self, EJ_asymmetries, res_ind, phi_e, resonator_quality_factor, n_eigenstates=4):
+            res = self.resonators[res_ind]
+            Nr = res.fock_dim
             device_dimension = self.N_phi*self.N_charge
-            a_op = kron(eye(device_dimension), destroy(res.fock_dim, format="csr"))
+            a_dag = diags(np.sqrt(np.arange(1, Nr)), -1, shape=(Nr, Nr), format="csr")
+            a_dag_full = kron(eye(device_dimension, format="csr"), a_dag, format="csr")
+            E_J1_orig = self.E_J1
+            E_J2_orig = self.E_J2
+    
+            try:
+                gammaPs = []
+                for EJ_asymmetry in EJ_asymmetries:
+                    self.E_J1 = E_J1_orig*(1+EJ_asymmetry)
+                    self.E_J2 = E_J2_orig*(1-EJ_asymmetry)
 
-            vals, vecs = eigsh(H, k=2, which="SA")
+                    H_tot = self.get_coupled_hamiltonian_asymm(res_ind, phi_e)
+                    energies, states = eigsh(H_tot, k=n_eigenstates, which="SA")
 
-            idx = np.argsort(vals)
-            vals = vals[idx]
-            vecs = vecs[:, idx]
+                    gamma_p = self.Purcell_rate(
+                        energies,
+                        states,
+                        n_eigenstates,
+                        a_dag_full,
+                        res,
+                        resonator_quality_factor,
+                        Nr,
+                    )
+                    gammaPs.append(gamma_p)
+                return gammaPs
+            finally:
+                self.E_J1 = E_J1_orig
+                self.E_J2 = E_J2_orig
+    
+    def Purcell_rate(self, energies, states, n_eigenstates, a_dag_full, resonator, resonator_quality_factor, Nr):
+        
+        idx = np.argsort(energies)
+        energies = energies[idx]
+        states = states[:, idx]
 
-            g_state = vecs[:, 0]
-            e_state = vecs[:, 1] # assuming f_q < f_r, f_int
+        ground_state = states[:, 0]
+        mediator_operator = kron(
+            self.ni_op, eye(Nr, format="csr"), format="csr"
+        )
+        mediator_state_index = self.identify_mediator_state_index(
+            ground_state,
+            states,
+            mediator_operator=mediator_operator,
+            excluded_indices=[0],
+            min_overlap=0.5,
+        )
 
-            gamma = kappa_r*np.abs(g_state.conj() @ (a_op @ e_state))**2
+        target_q0_r1 = a_dag_full @ ground_state
+        target_q0_r1_norm = np.linalg.norm(target_q0_r1)
+        if target_q0_r1_norm == 0:
+            raise RuntimeError("Cannot identify the resonator-like state from the ground state")
+        target_q0_r1 /= target_q0_r1_norm
+        state_q0_r1_index = self.identify_state_index(
+            [target_q0_r1],
+            states,
+            excluded_indices=[0, mediator_state_index],
+            min_overlap=0.5,
+        )[0][0]
+        state_q1_r0_index = next(
+            state_index
+            for state_index in range(1, n_eigenstates)
+            if state_index not in {mediator_state_index, state_q0_r1_index}
+        )
 
-            T1 = 1/gamma
-            return T1 * 10 ** (-6) # ms
+        q1_state = states[:, state_q1_r0_index]
+        matrix_element_sq = np.abs(q1_state.conj() @ (a_dag_full @ ground_state))**2
 
-    def Purcell_lim_T1_analytical(self, res_ind, phi_e, kappa_r):
+        kappa_r = _kappa_from_quality_factor(
+            resonator,
+            resonator_quality_factor,
+        )
+        return kappa_r * matrix_element_sq
 
-            H_effs = self.get_h_effs_symm(phi_e)
-            H_eff = H_effs[res_ind]
-            vals, vecs = H_eff.eigenstates(eigvals=4)
-            f_q = vals[1] - vals[0]
-
-            res = self.resonators[res_ind]
-            f_r = res.freq
-
-            delta = f_r - f_q
-
-            g_charge_charge = self.res_coupling_strengths[res_ind]
-            g = g_charge_charge * ( self.get_n_zpf(phi_e) * res.get_n_zpf())
-
-            gamma = kappa_r*np.abs(g/delta)**2
-            T1 = 1/gamma * 10 ** (-6) # ms
-            return T1
 
 def get_g_ij(state_i, state_j, eigstates,  n_op, g, nr_zpf):
 
@@ -1505,6 +2088,20 @@ def Ecs_from_caps_qi(CJ1, CJ2, C_shunt):
 
 def ECJ_to_CJ(E_cj):
     return 1/(2*E_cj/unit_fF_inv_to_GHz)
+
+def cap_matrix_qi_basis(k, cap_matrix):
+    S = np.matrix([
+
+                [1 , 1, 0],
+
+                [(1+k)/2, (k-1)/2, 0],
+
+                [0, 0, 1]
+
+            ])
+    
+    transformed_cap_matrix = np.linalg.inv(S.T) * cap_matrix * np.linalg.inv(S)
+    return transformed_cap_matrix
 
 e = 1.602*10**(-19)
 h = 6.626*10**(-34)
