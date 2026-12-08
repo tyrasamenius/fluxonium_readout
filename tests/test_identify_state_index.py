@@ -30,6 +30,65 @@ class IdentifyStateIndexTests(unittest.TestCase):
             device.nq_op.shape,
         )
 
+    def test_ng_is_forwarded_to_bo_and_a00_fast_mode_solve(self):
+        device = Double_Junc_Fluxonium.__new__(Double_Junc_Fluxonium)
+        device.E_J1 = 2.0
+        device.E_J2 = 2.0
+        phi_vals = np.array([-1.0, 0.0, 1.0])
+        energies = np.tile(np.arange(3, dtype=float), (3, 1))
+        states = np.tile(np.eye(3, dtype=complex), (3, 1, 1))
+
+        with patch.object(
+            device,
+            "_get_fast_mode_eigensystem_symm",
+            return_value=(phi_vals, energies, states),
+        ) as fast_mode_solve:
+            device.get_BO_correction_symm(
+                1.5,
+                phi_vals=phi_vals,
+                N_charge=3,
+                ng=0.25,
+            )
+            call_args = fast_mode_solve.call_args.args
+            self.assertEqual(call_args[:2], (1.5, 0.25))
+            np.testing.assert_array_equal(call_args[2], phi_vals)
+            self.assertEqual(call_args[3], 3)
+
+            device.get_A_00(
+                1.5,
+                phi_vals=phi_vals,
+                N_charge=3,
+                ng=0.4,
+            )
+            call_args = fast_mode_solve.call_args.args
+            self.assertEqual(call_args[:2], (1.5, 0.4))
+            np.testing.assert_array_equal(call_args[2], phi_vals)
+            self.assertEqual(call_args[3], 3)
+
+    def test_ng_is_propagated_through_reduced_hamiltonians(self):
+        device = Double_Junc_Fluxonium.__new__(Double_Junc_Fluxonium)
+        device.n_sq_op = np.eye(2)
+        device.get_classical_approximation_symm = Mock(return_value=np.eye(2))
+        device.get_BO_correction_symm = Mock(return_value=np.eye(2))
+        device.get_BH_correction_symm = Mock(return_value=2 * np.eye(2))
+
+        device.BO_h_symm(1.0, 2.0, 0.0, N_charge=5, ng=0.3)
+        self.assertEqual(
+            device.get_BO_correction_symm.call_args.kwargs["ng"],
+            0.3,
+        )
+
+        device.get_BO_correction_symm.reset_mock()
+        device.BH_h_symm(1.0, 2.0, 0.0, ng=0.4, N_charge=5)
+        self.assertEqual(
+            device.get_BO_correction_symm.call_args.kwargs["ng"],
+            0.4,
+        )
+        self.assertEqual(
+            device.get_BH_correction_symm.call_args.args[:3],
+            (1.0, 2.0, 0.4),
+        )
+
     def test_returns_best_matching_eigenstate_and_overlap(self):
         device = Double_Junc_Fluxonium.__new__(Double_Junc_Fluxonium)
         eigenstates = np.eye(3, dtype=complex)

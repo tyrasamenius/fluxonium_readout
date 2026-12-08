@@ -439,7 +439,7 @@ class Double_Junc_Fluxonium(Device):
                 self.C_J2,
             ) = state
 
-    def _get_fast_mode_eigensystem_symm(self, E_Ci, phi_vals, N_charge):
+    def _get_fast_mode_eigensystem_symm(self, E_Ci, ng, phi_vals, N_charge):
         if (
             not isinstance(N_charge, (int, np.integer))
             or N_charge < 3
@@ -458,7 +458,7 @@ class Double_Junc_Fluxonium(Device):
             np.diag(np.ones(N_charge - 1), 1)
             + np.diag(np.ones(N_charge - 1), -1)
         ) / 2
-        charging_i = np.diag(4 * E_Ci * n_vals**2)
+        charging_i = np.diag(4 * E_Ci * (n_vals-ng)**2)
         energies = np.empty((phi_vals.size, N_charge))
         states = np.empty((phi_vals.size, N_charge, N_charge), dtype=complex)
 
@@ -494,36 +494,38 @@ class Double_Junc_Fluxonium(Device):
         )
         return diags(potential)
 
-    def get_BO_correction_symm(self, E_Ci, phi_vals=None, N_charge=41):
-        """Return the exact conditional ground energy above the classical minimum. No harmonic approximation, the true groundstate energy of the fast mode is used."""
+    def get_BO_correction_symm(
+        self, E_Ci, phi_vals=None, N_charge=41, ng=0
+    ):
+        """Return the conditional ground energy above the classical minimum."""
         if phi_vals is None:
             phi_vals = self.phi_vals_symm
         phi_vals, energies, _ = self._get_fast_mode_eigensystem_symm(
-            E_Ci, phi_vals, N_charge
+            E_Ci, ng, phi_vals, N_charge
         )
         classical_josephson = -np.abs(
             (self.E_J1 + self.E_J2) * np.cos(phi_vals / 2)
         )
         return diags(energies[:, 0] - classical_josephson)
 
-    def get_A_00(self, E_Ci, phi_vals=None, N_charge=41):
+    def get_A_00(self, E_Ci, phi_vals=None, N_charge=41, ng=0):
         """Return A_00 = i <chi_0|d_phi chi_0> in the parallel-transport gauge."""
         if phi_vals is None:
             phi_vals = self.phi_vals_symm
         phi_vals, _, states = self._get_fast_mode_eigensystem_symm(
-            E_Ci, phi_vals, N_charge
+            E_Ci, ng, phi_vals, N_charge
         )
         ground_states = states[:, :, 0]
         derivative = np.gradient(ground_states, phi_vals, axis=0, edge_order=2)
         connection = 1j * np.sum(np.conj(ground_states) * derivative, axis=1)
         return np.real_if_close(connection)
 
-    def get_A_a0(self, E_Ci, phi_vals=None, N_charge=41):
+    def get_A_a0(self, E_Ci, ng, phi_vals=None, N_charge=41):
         """Return A_a0 = i <chi_a|d_phi chi_0> for all excited fast states."""
         if phi_vals is None:
             phi_vals = self.phi_vals_symm
         phi_vals, energies, states = self._get_fast_mode_eigensystem_symm(
-            E_Ci, phi_vals, N_charge
+            E_Ci, ng, phi_vals, N_charge
         )
         cos_theta_op = (
             np.diag(np.ones(N_charge - 1), 1)
@@ -553,21 +555,43 @@ class Double_Junc_Fluxonium(Device):
                 / (energies[phi_idx, 0] - energies[phi_idx, 1:])
             )
 
-        return A_a0
+        return A_a0, energies
 
     def get_BH_correction_symm(
-        self, E_Cq, E_Ci, phi_vals=None, N_charge=41
+        self, E_Cq, E_Ci, ng=0, phi_vals=None, N_charge=41
     ):
         """Return the diagonal geometric correction 4 E_Cq sum_a |A_a0|^2."""
         if phi_vals is None:
             phi_vals = self.phi_vals_symm
         phi_vals = np.asarray(phi_vals, dtype=float)
-        A_a0 = self.get_A_a0(E_Ci, phi_vals, N_charge)
+        A_a0, energies = self.get_A_a0(E_Ci, ng, phi_vals, N_charge)
         quantum_metric = np.sum(np.abs(A_a0)**2, axis=1)
+        H_00_SW = -64*E_Cq**2 * np.sum(np.abs(A_a0)**2 / (energies[:, 1:] - energies[:, [0]]), axis=1)
+
         return diags(4 * E_Cq * quantum_metric)
 
+    def multiband_BH_correction(
+        self, E_Cq, E_Ci, ng=0, phi_vals=None, N_charge=41
+    ):
+        if phi_vals is None:
+            phi_vals = self.phi_vals_symm
+        phi_vals = np.asarray(phi_vals, dtype=float)
+        A_a0, energies = self.get_A_a0(E_Ci, ng, phi_vals, N_charge)
+        H_00_SW = diags(-64*E_Cq**2 * np.sum(np.abs(A_a0)**2 / (energies[:, 1:] - energies[:, [0]]), axis=1))*self.n_sq_op
+        return H_00_SW
+    
     def plot_corrected_potentials_symm(
-        self, E_Cq, E_Ci, phi_e, phi_vals=None, N_charge=41, ax=None, show_clasical=True, show_BO=True, show_BH=True
+        self,
+        E_Cq,
+        E_Ci,
+        phi_e,
+        phi_vals=None,
+        N_charge=41,
+        ax=None,
+        show_clasical=True,
+        show_BO=True,
+        show_BH=True,
+        ng=0,
     ):
         """Plot the classical, BO-corrected, and BO+BH-corrected potentials."""
         if phi_vals is None:
@@ -578,10 +602,10 @@ class Double_Junc_Fluxonium(Device):
             phi_e, phi_vals=phi_vals
         ).diagonal()
         bo_correction = self.get_BO_correction_symm(
-            E_Ci, phi_vals=phi_vals, N_charge=N_charge
+            E_Ci, phi_vals=phi_vals, N_charge=N_charge, ng=ng
         ).diagonal()
         bh_correction = self.get_BH_correction_symm(
-            E_Cq, E_Ci, phi_vals=phi_vals, N_charge=N_charge
+            E_Cq, E_Ci, ng=ng, phi_vals=phi_vals, N_charge=N_charge
         ).diagonal()
 
         if ax is None:
@@ -623,21 +647,34 @@ class Double_Junc_Fluxonium(Device):
         ax.legend()
         return fig, ax
 
-    def BO_h_symm(self, E_Cq, E_Ci, phi_e, N_charge=41):
+    def BO_h_symm(self, E_Cq, E_Ci, phi_e, N_charge=41, ng=0):
         """Build the single-band reduced Hamiltonian with the exact BO potential."""
         return (
             4 * E_Cq * self.n_sq_op
             + self.get_classical_approximation_symm(phi_e)
-            + self.get_BO_correction_symm(E_Ci, N_charge=N_charge)
+            + self.get_BO_correction_symm(
+                E_Ci,
+                N_charge=N_charge,
+                ng=ng,
+            )
         )
 
-    def BH_h_symm(self, E_Cq, E_Ci, phi_e, N_charge=41):
+    def BH_h_symm(self, E_Cq, E_Ci, phi_e, ng=0, N_charge=41):
         """Build the single-band reduced Hamiltonian with the diagonal geometric correction."""
         return (
             4 * E_Cq * self.n_sq_op
             + self.get_classical_approximation_symm(phi_e)
-            + self.get_BO_correction_symm(E_Ci, N_charge=N_charge)
-            + self.get_BH_correction_symm(E_Cq, E_Ci, N_charge=N_charge)
+            + self.get_BO_correction_symm(
+                E_Ci,
+                N_charge=N_charge,
+                ng=ng,
+            )
+            + self.get_BH_correction_symm(
+                E_Cq,
+                E_Ci,
+                ng,
+                N_charge=N_charge,
+            )
         )
 
     def plot_transitions_over_flux_base(
@@ -660,25 +697,61 @@ class Double_Junc_Fluxonium(Device):
         plt.legend()
         return energy_over_flux
 
+    def f01_over_ng_BO(self, E_Cq, E_Ci, ngs, phi_e, N_levels, N_charge=41):
+        """Return the f01 transition frequency as a function of ng using the single-band Born-Oppenheimer Hamiltonian."""
+        f01s = []
+        for ng in ngs:
+            hamiltonian = self.BO_h_symm(
+                E_Cq,
+                E_Ci,
+                phi_e,
+                N_charge=N_charge,
+                ng=ng,
+            )
+            energies = eigsh(
+                hamiltonian, k=max(N_levels, 15), which="SA", return_eigenvectors=False
+            )
+            energies.sort()
+            f01s.append(energies[1] - energies[0])
+        return np.array(f01s)
+
+    def f01_over_ng_BH(self, E_Cq, E_Ci, ngs, phi_e, N_levels, N_charge=41):
+            """Return the f01 transition frequency as a function of ng using the single-band Born-Oppenheimer Hamiltonian."""
+            f01s = []
+            for ng in ngs:
+                hamiltonian = self.BH_h_symm(
+                    E_Cq,
+                    E_Ci,
+                    phi_e,
+                    N_charge=N_charge,
+                    ng=ng,
+                )
+                energies = eigsh(
+                    hamiltonian, k=max(N_levels, 15), which="SA", return_eigenvectors=False
+                )
+                energies.sort()
+                f01s.append(energies[1] - energies[0])
+            return np.array(f01s)
+
     def plot_transitions_over_flux_BO(
-        self, E_Cq, E_Ci, phi_es, N_levels, N_charge=41
+        self, E_Cq, E_Ci, phi_es, N_levels, N_charge=41, ng=0
     ):
         """Plot transitions using the single-band Born-Oppenheimer Hamiltonian."""
         return self.plot_transitions_over_flux_base(
             lambda phi_e: self.BO_h_symm(
-                E_Cq, E_Ci, phi_e, N_charge=N_charge
+                E_Cq, E_Ci, phi_e, N_charge=N_charge, ng=ng
             ),
             phi_es,
             N_levels,
         )
 
     def plot_transitions_over_flux_BH(
-        self, E_Cq, E_Ci, phi_es, N_levels, N_charge=41
+        self, E_Cq, E_Ci, phi_es, N_levels, N_charge=41, ng=0
     ):
         """Plot transitions using the BO Hamiltonian with the diagonal BH correction."""
         return self.plot_transitions_over_flux_base(
             lambda phi_e: self.BH_h_symm(
-                E_Cq, E_Ci, phi_e, N_charge=N_charge
+                E_Cq, E_Ci, phi_e, ng=ng, N_charge=N_charge
             ),
             phi_es,
             N_levels,
@@ -889,7 +962,6 @@ class Double_Junc_Fluxonium(Device):
         plt.xlabel(r"$n_g$")
         plt.ylabel(r"$f_{01}$ (GHz)")
         plt.xlim(0, 1)
-        plt.grid(alpha=0.3)
         plt.tight_layout()
         plt.show()
 

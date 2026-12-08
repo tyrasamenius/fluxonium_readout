@@ -2,6 +2,8 @@
 
 ## 2026-12-01
 
+- Propagated offset charge `ng` through the symmetric fast-mode eigensystem,
+  BO/BH corrections, reduced Hamiltonians, and corrected-potential plotting.
 - Added a reusable full coupled-eigensystem flux sweep and Purcell T1-over-
   flux post-processing from the stored eigenpairs, keeping diagonalization
   independent of the analysis performed on those eigenstates. Full chi sweeps
