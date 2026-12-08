@@ -1,5 +1,16 @@
 # Change log
 
+## 2026-12-08
+
+- Added `Double_Junc_Fluxonium.find_chi_qi` to calculate the full two-mode
+  qubit/internal-mode cross-Kerr at one flux point without a resonator. It
+  identifies the internal-mode excitation, takes the lowest remaining
+  excitation as the qubit state, and uses the internal-mode charge operator
+  to identify the joint excitation.
+- Fixed the analytical chi flux sweep to pass the flux and qubit-internal
+  coupling to `find_chi_qi` correctly, use the numeric internal-resonator
+  coupling strength rather than its sparse operator, and return the sweep.
+
 ## 2026-12-01
 
 - Propagated offset charge `ng` through the symmetric fast-mode eigensystem,

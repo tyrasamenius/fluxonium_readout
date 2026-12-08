@@ -129,6 +129,77 @@ class IdentifyStateIndexTests(unittest.TestCase):
                 [reference_state], eigenstates, min_overlap=0.5
             )
 
+    def test_find_chi_qi_uses_identified_two_mode_states(self):
+        device = Double_Junc_Fluxonium.__new__(Double_Junc_Fluxonium)
+        device.ni_op = np.zeros((4, 4))
+        device.ni_op[0, 2] = device.ni_op[2, 0] = 1.0
+        device.ni_op[1, 3] = device.ni_op[3, 1] = 1.0
+        device.get_h_asymm = Mock(return_value="hamiltonian")
+
+        energies = np.array([8.0, 0.0, 5.0, 2.0])
+        states = np.eye(4, dtype=complex)[:, [3, 0, 2, 1]]
+        with patch.object(
+            fluxonium_classes,
+            "eigsh",
+            return_value=(energies, states),
+        ) as diagonalize:
+            chi_qi = device.find_chi_qi(
+                1.2,
+                0.4,
+                np.pi,
+                g_qi=0.03,
+                ng=0.2,
+                n_eigenstates=4,
+            )
+
+        self.assertEqual(len(chi_qi), 2)
+        self.assertAlmostEqual(chi_qi[0], 1.0)
+        self.assertAlmostEqual(chi_qi[1], 5.0)
+        device.get_h_asymm.assert_called_once_with(
+            1.2,
+            0.4,
+            0.03,
+            np.pi,
+            ng=0.2,
+        )
+        diagonalize.assert_called_once_with(
+            "hamiltonian",
+            k=4,
+            which="SA",
+        )
+
+    def test_find_chi_qi_requires_four_eigenstates(self):
+        device = Double_Junc_Fluxonium.__new__(Double_Junc_Fluxonium)
+
+        with self.assertRaisesRegex(ValueError, "at least 4"):
+            device.find_chi_qi(1.0, 0.5, np.pi, n_eigenstates=3)
+
+    def test_analytical_chi_flux_sweep_returns_values_and_uses_correct_arguments(self):
+        device = Double_Junc_Fluxonium.__new__(Double_Junc_Fluxonium)
+        device.resonators = [SimpleNamespace(get_freq_eff=lambda: 5.0)]
+        device.eff_ECs = [np.array([2.0, 0.5, 0.1])]
+        device.res_coupling_strengths = [np.array([0.0, 0.2])]
+        device.res_couplings = ["sparse coupling operators"]
+        device.find_chi_qi = Mock(
+            side_effect=[(0.3, 7.0), (0.2, 6.0)]
+        )
+
+        chi = device.find_chi_analytical_over_flux(0, [0.2, -0.1])
+
+        expected = np.array([
+            -0.2**2 * 0.3 / ((7.0 - 5.0) * (7.0 - 5.0 + 0.3)) * 1e3,
+            -0.2**2 * 0.2 / ((6.0 - 5.0) * (6.0 - 5.0 + 0.2)) * 1e3,
+        ])
+        np.testing.assert_allclose(chi, expected)
+        self.assertEqual(
+            device.find_chi_qi.call_args_list[0].args,
+            (2.0, 0.5, -0.1),
+        )
+        self.assertEqual(
+            device.find_chi_qi.call_args_list[0].kwargs,
+            {"g_qi": 0.1},
+        )
+
     def test_full_spectrum_plot_highlights_tracked_states(self):
         device = Double_Junc_Fluxonium.__new__(Double_Junc_Fluxonium)
         device.resonators = [SimpleNamespace(get_freq_eff=lambda: 5.0)]

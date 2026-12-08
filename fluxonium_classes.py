@@ -1228,7 +1228,6 @@ class Double_Junc_Fluxonium(Device):
         self,
         res_ind,
         phi_es,
-        qubit_phi_e=np.pi,
         n_eigenstates=43,
         return_spectrum=False,
         eigensystem=None,
@@ -1390,6 +1389,48 @@ class Double_Junc_Fluxonium(Device):
             "symmetric": bool(symmetric),
             "res_ind": res_ind,
         }
+
+    def find_chi_analytical_over_flux(
+            self,
+            res_ind,
+            phi_es
+        ):
+
+        """Sweep chi using the analytical formula, leaving flux points with ambiguous states unplotted."""
+        if not hasattr(self, "res_couplings"):
+            raise RuntimeError("Call add_resonator_coupling first")
+
+        res = self.resonators[res_ind]
+        fr_eff_bare = res.get_freq_eff()
+        EC_eff = self.eff_ECs[res_ind]
+
+        g_ir = self.res_coupling_strengths[res_ind][1]
+
+        phi_es = np.asarray(phi_es, dtype=float)
+        if phi_es.ndim != 1 or phi_es.size == 0:
+            raise ValueError("phi_es must be a non-empty one-dimensional array")
+        sorted_indices = np.argsort(phi_es)
+        sorted_phi_es = phi_es[sorted_indices]
+        if np.any(np.diff(sorted_phi_es) <= 0):
+            raise ValueError("phi_es values must be unique")
+
+        chis = []
+        chi_qis = []
+        delta_irs = []
+
+        for phi_ext in sorted_phi_es:
+            chi_qi, f_i_01 = self.find_chi_qi(
+                EC_eff[0],
+                EC_eff[1],
+                phi_ext,
+                g_qi=EC_eff[2],
+            )
+            delta_ir = f_i_01 - fr_eff_bare
+            chi = np.abs(g_ir)**2*chi_qi / (delta_ir*(delta_ir+chi_qi))
+            chis.append(chi*10**3) 
+            chi_qis.append(chi_qi*10**3)
+            delta_irs.append(delta_ir)
+        return np.asarray(chis), np.asarray(chi_qis), np.asarray(delta_irs)
 
     def _purcell_T1_from_eigenpairs(
         self,
@@ -1815,6 +1856,75 @@ class Double_Junc_Fluxonium(Device):
             all_overlaps.append(overlaps)
 
         return indices, all_overlaps
+
+    def find_chi_qi(
+        self,
+        E_Cq,
+        E_Ci,
+        phi_e,
+        g_qi=0.0,
+        ng=0,
+        n_eigenstates=20,
+        min_overlap=0.5,
+    ):
+        """Return the full two-mode qubit/internal-mode cross-Kerr in GHz."""
+        if not isinstance(n_eigenstates, (int, np.integer)) or n_eigenstates < 4:
+            raise ValueError("n_eigenstates must be an integer of at least 4")
+
+        hamiltonian = self.get_h_asymm(
+            E_Cq,
+            E_Ci,
+            g_qi,
+            phi_e,
+            ng=ng,
+        )
+        energies, states = eigsh(
+            hamiltonian,
+            k=n_eigenstates,
+            which="SA",
+        )
+        order = np.argsort(energies)
+        energies = energies[order]
+        states = states[:, order]
+
+        ground_state = states[:, 0]
+        i1_index = self.identify_mediator_state_index(
+            ground_state,
+            states,
+            mediator_operator=self.ni_op,
+            excluded_indices=[0],
+            min_overlap=min_overlap,
+        )
+        q1_index = next(
+            state_index
+            for state_index in range(1, n_eigenstates)
+            if state_index != i1_index
+        )
+
+        target_q1_i1 = self.ni_op @ states[:, q1_index]
+        target_norm = np.linalg.norm(target_q1_i1)
+        if target_norm == 0:
+            raise RuntimeError(
+                "Cannot identify the joint qubit/internal-mode excitation "
+                "from the qubit excitation"
+            )
+        target_q1_i1 /= target_norm
+        q1_i1_index = self.identify_state_index(
+            [target_q1_i1],
+            states,
+            excluded_indices=[0, q1_index],
+            min_overlap=min_overlap,
+        )[0][0]
+
+        chi_qi = (
+            energies[q1_i1_index]
+            - energies[q1_index]
+            - energies[i1_index]
+            + energies[0]
+        )
+
+        f_i_01 = energies[i1_index] - energies[0]
+        return chi_qi, f_i_01
 
     def Purcell_rate_perturbative(
         self,
